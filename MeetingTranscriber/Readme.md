@@ -11,7 +11,7 @@ Local meeting transcription, approximate speaker diarization, and optional Ollam
 
 ```bash
 brew install ffmpeg ollama
-pip install mlx-whisper resemblyzer webrtcvad scikit-learn soundfile numpy requests
+pip install mlx-whisper resemblyzer webrtcvad scikit-learn scipy soundfile numpy requests
 ```
 
 The scripts enforce Apple Silicon because transcription uses MLX. For summaries, start Ollama and install a local model:
@@ -35,7 +35,7 @@ Use `--skip-summary` to produce transcripts without Ollama. Supported inputs inc
 
 ## Batch processing
 
-Preview discovery first:
+Preview discovery first. A batch dry run needs only Python and does not query Ollama or load the models.
 
 ```bash
 python MeetingTranscriber_batch.py /path/to/recordings --language de --dry-run
@@ -54,4 +54,12 @@ python MeetingTranscriber_batch.py /path/to/recordings \
 
 Use `--offline` after the Whisper model is cached to prevent model downloads, `--skip-summary` for transcripts only, and `--force` to reprocess completed meetings. Run the selected script with `--help` for all current tuning and output options.
 
-Outputs include Markdown/plain transcripts, JSON metadata, and optional Markdown summaries. Speaker labels are clustering estimates, not verified identities; review important decisions and action items against the recording.
+### Improving batch transcription
+
+- Set `--language de` or `--language en` for a meeting in one known language. Omit it for automatic detection per speech chunk. Try `--model accurate` for the larger Whisper model.
+- Use a short hint such as `--initial-prompt "AIDAmri, DataLad, OpenAlex"` for names and technical terms. Whisper receives it with each speech chunk. Check uncommon names against the recording.
+- Speaker counts are estimated from voice similarity, normally between one and four. Set both limits to the same number for a known count. Use `--max-speakers 1` for a solo recording to skip voice encoding. Short turns may remain `UNKNOWN`.
+- `--vad-aggressiveness` controls the shared speech detector for transcription and speaker labeling. The default is 2. Try 0 or 1 for quiet speech, or 3 for noisy backgrounds. If no speech is detected, the script leaves the extracted WAV and skips transcription and summarization.
+- In folders with several videos, automatic audio selection uses a matching filename stem or the video's own audio. Check the source paths with `--dry-run` before processing. Use `--audio-source video` to ignore sidecar tracks.
+
+The batch script writes a normalized WAV, a Markdown transcript, a meeting JSON file and a Markdown summary (a placeholder with `--skip-summary`). Speaker labels are clustering estimates, not verified identities; review important decisions and action items against the recording.

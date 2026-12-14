@@ -1,4 +1,5 @@
-""""
+#!/usr/bin/env python3
+"""
 Created on 15.05.2026
 
 @authors: Markus Aswendt, ChatGPT
@@ -9,28 +10,17 @@ D-60590 Frankfurt am Main
 
 """
 
-#!/usr/bin/env python3
-
 import argparse
-import contextlib
 import json
+import math
 import os
 import re
 import subprocess
-import tempfile
 import wave
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import List, Dict, Any, Optional
-
-import mlx_whisper
-import numpy as np
-import requests
-import soundfile as sf
-import webrtcvad
-
-from resemblyzer import VoiceEncoder, preprocess_wav
-from sklearn.cluster import AgglomerativeClustering
 
 
 @dataclass
@@ -46,13 +36,6 @@ class SpeakerSegment:
     start: float
     end: float
     speaker: str
-
-
-FILLER_ONLY_WORDS = {
-    "yes", "yeah", "mhm", "hm", "hmm", "uh", "um", "okay", "ok",
-    "ja", "jaja", "genau", "äh", "ähm", "hmhm", "nein", "also",
-    "thank", "you", "thanks", "danke", "bitte",
-}
 
 
 # -----------------------------------------------------------------------------
@@ -165,6 +148,8 @@ def resolve_whisper_model(selection: str, offline: bool = False) -> str:
 
 def get_installed_ollama_models(ollama_url: str) -> List[str]:
     """Return model names currently installed in the local Ollama instance."""
+    import requests
+
     try:
         response = requests.get(f"{ollama_url}/api/tags", timeout=5)
         response.raise_for_status()
@@ -296,7 +281,7 @@ def extract_audio(video_path: Path, wav_path: Path) -> None:
 
 
 def normalize_word(word: str) -> str:
-    return re.sub(r"[^A-Za-zÄÖÜäöüß0-9]+", "", word).lower()
+    return "".join(c for c in word.casefold() if c.isalnum())
 
 
 def collapse_consecutive_words(text: str, max_repeat: int = 2) -> str:
@@ -346,6 +331,7 @@ def collapse_repeated_phrases(text: str, max_phrase_words: int = 10) -> str:
     if len(words) < 6:
         return text
 
+    normalized = [normalize_word(w) for w in words]
     i = 0
     output = []
 
@@ -357,20 +343,14 @@ def collapse_repeated_phrases(text: str, max_phrase_words: int = 10) -> str:
                 continue
 
             phrase = words[i:i + phrase_len]
-            next_phrase = words[i + phrase_len:i + phrase_len * 2]
-
-            phrase_norm = [normalize_word(w) for w in phrase]
-            next_norm = [normalize_word(w) for w in next_phrase]
-
-            if phrase_norm == next_norm:
+            phrase_norm = normalized[i:i + phrase_len]
+            if any(phrase_norm) and phrase_norm == normalized[i + phrase_len:i + phrase_len * 2]:
                 output.extend(phrase)
 
                 i += phrase_len * 2
 
                 while i + phrase_len <= len(words):
-                    candidate = words[i:i + phrase_len]
-                    candidate_norm = [normalize_word(w) for w in candidate]
-
+                    candidate_norm = normalized[i:i + phrase_len]
                     if candidate_norm == phrase_norm:
                         i += phrase_len
                     else:
@@ -425,17 +405,19 @@ def remove_low_diversity_tail(text: str, min_tail_words: int = 12, diversity_thr
     if len(words) < min_tail_words:
         return text
 
-    for start in range(len(words) - min_tail_words):
-        tail = words[start:]
-        norm_tail = [normalize_word(w) for w in tail if normalize_word(w)]
-
-        if len(norm_tail) < min_tail_words:
-            continue
-
-        unique_ratio = len(set(norm_tail)) / len(norm_tail)
-
-        if unique_ratio < diversity_threshold:
-            return " ".join(words[:start]).strip()
+    # Scan suffixes once, preserving the earliest matching boundary.
+    seen = set()
+    count = 0
+    cut = len(words)
+    for i in range(len(words) - 1, -1, -1):
+        word = normalize_word(words[i])
+        if word:
+            seen.add(word)
+            count += 1
+        if count >= min_tail_words and len(seen) / count < diversity_threshold:
+            cut = i
+    if cut < len(words):
+        return " ".join(words[:cut])
 
     return text
 
@@ -463,43 +445,13 @@ def clean_repeated_text(text: str) -> str:
 
 
 def should_keep_transcript_segment(text: str) -> bool:
-    """
-    Drops low-information hallucination-like segments.
-    Keeps normal speech.
-    """
-    clean = re.sub(r"[^A-Za-zÄÖÜäöüß0-9\s]", " ", text).strip()
-    words = [normalize_word(w) for w in clean.split()]
-    words = [w for w in words if w]
-
-    if not words:
+    # Short answers (including votes and negations) can change a decision.
+    words = segment_text_key(text).split()
+    if not words or " ".join(words) in {"thanks for watching", "thank you for watching"}:
         return False
-
-    normalized_text = " ".join(words)
-
-    # Common Whisper hallucinations during silence / low-volume audio.
-    silence_hallucinations = {
-        "thank you",
-        "thank you thank you",
-        "thanks",
-        "thanks for watching",
-        "thank you for watching",
-        "danke",
-        "danke schön",
-        "vielen dank",
-    }
-
-    if normalized_text in silence_hallucinations:
+    if all(w in {"mhm", "hm", "hmm", "uh", "um", "äh", "ähm", "hmhm"} for w in words):
         return False
-
-    if len(words) <= 5 and all(w in FILLER_ONLY_WORDS for w in words):
-        return False
-
-    unique_ratio = len(set(words)) / len(words)
-
-    if len(words) >= 8 and unique_ratio < 0.25:
-        return False
-
-    return True
+    return len(words) < 8 or len(set(words)) / len(words) >= 0.25
 
 
 def segment_text_key(text: str) -> str:
@@ -525,15 +477,18 @@ def remove_repeated_segment_loops(
     last_key = None
     repeat_count = 0
 
+    previous = None
     for seg in segments:
         key = segment_text_key(seg.text)
 
-        if key and key == last_key:
+        if (key and key == last_key and previous is not None
+                and previous.speaker == seg.speaker and seg.start - previous.end <= 1.5):
             repeat_count += 1
         else:
             repeat_count = 1
             last_key = key
 
+        previous = seg
         if repeat_count <= max_consecutive_repeats:
             cleaned.append(seg)
 
@@ -567,7 +522,7 @@ def merge_regions_for_transcription(
         gap = region.start - cur_end
         new_len = region.end - cur_start
 
-        if gap <= max_gap_seconds and new_len <= max_chunk_seconds:
+        if gap <= max_gap_seconds and new_len + 2 * pad_seconds <= max_chunk_seconds:
             cur_end = max(cur_end, region.end)
         else:
             start = max(0.0, cur_start - pad_seconds)
@@ -584,13 +539,18 @@ def merge_regions_for_transcription(
         end = min(total_duration, end)
     merged.append(SpeakerSegment(start=start, end=end, speaker="UNKNOWN"))
 
+    # Do not decode the same padding twice at adjacent chunk boundaries.
+    for left, right in zip(merged, merged[1:]):
+        if left.end > right.start:
+            left.end = right.start = (left.end + right.start) / 2
     return merged
 
 
 def transcribe_audio_chunk(
-    chunk_wav_path: Path,
+    audio,
     whisper_model: str,
     language: Optional[str],
+    initial_prompt: Optional[str] = None,
 ) -> List[TranscriptSegment]:
     """
     Transcribes one speech chunk with anti-loop decoding settings.
@@ -617,7 +577,11 @@ def transcribe_audio_chunk(
     if language:
         kwargs["language"] = language
 
-    result = mlx_whisper.transcribe(str(chunk_wav_path), **kwargs)
+    import mlx_whisper
+
+    if initial_prompt:
+        kwargs["initial_prompt"] = initial_prompt
+    result = mlx_whisper.transcribe(audio, **kwargs)
 
     segments: List[TranscriptSegment] = []
 
@@ -645,83 +609,31 @@ def transcribe_audio(
     wav_path: Path,
     whisper_model: str,
     language: Optional[str],
+    speech_regions: List[SpeakerSegment],
+    initial_prompt: Optional[str] = None,
 ) -> List[TranscriptSegment]:
-    """
-    Local transcription using MLX Whisper on Apple Silicon.
+    """Read only speech windows as normalized float32 samples for MLX."""
+    import soundfile as sf
 
-    This version first cuts the audio into VAD speech chunks and only sends those
-    chunks to Whisper. This greatly reduces repeated hallucinations in silence.
-    """
-    print(f"Transcribing with MLX Whisper model: {whisper_model}")
-    print("Detecting speech regions before transcription to reduce hallucinations")
-
-    duration = read_wav_duration(wav_path)
-
-    speech_regions = collect_speech_regions(
-        wav_path=wav_path,
-        aggressiveness=3,
-        frame_ms=30,
-        padding_ms=300,
-        min_region_seconds=0.6,
-    )
-
-    transcript_chunks = merge_regions_for_transcription(
-        regions=speech_regions,
-        max_chunk_seconds=30.0,
-        max_gap_seconds=1.0,
-        pad_seconds=0.25,
-        total_duration=duration,
-    )
-
-    if not transcript_chunks:
-        print("No speech regions detected. Falling back to whole-file transcription.")
-        transcript_chunks = [SpeakerSegment(start=0.0, end=duration, speaker="UNKNOWN")]
-
-    wav, sample_rate = sf.read(str(wav_path))
-    if wav.ndim > 1:
-        wav = wav[:, 0]
-
-    all_segments: List[TranscriptSegment] = []
-
-    with tempfile.TemporaryDirectory(prefix="meeting_transcribe_chunks_") as tmpdir:
-        tmpdir_path = Path(tmpdir)
-
-        for idx, chunk in enumerate(transcript_chunks, start=1):
-            print(f"Transcribing speech chunk {idx}/{len(transcript_chunks)} "
+    segments = []
+    with sf.SoundFile(str(wav_path)) as wav:
+        rate = wav.samplerate
+        chunks = merge_regions_for_transcription(speech_regions, total_duration=len(wav) / rate)
+        for idx, chunk in enumerate(chunks, 1):
+            print(f"Transcribing speech chunk {idx}/{len(chunks)} "
                   f"[{format_timestamp(chunk.start)} - {format_timestamp(chunk.end)}]")
+            start = round(chunk.start * rate)
+            stop = round(chunk.end * rate)
+            wav.seek(start)
+            audio = wav.read(stop - start, dtype="float32")
+            for seg in transcribe_audio_chunk(audio, whisper_model, language, initial_prompt):
+                # Whisper can emit timestamps in its internal silence padding.
+                seg.start = max(0.0, seg.start) + start / rate
+                seg.end = min(stop / rate, seg.end + start / rate)
+                if seg.end > seg.start:
+                    segments.append(seg)
 
-            start_sample = max(0, int(chunk.start * sample_rate))
-            end_sample = min(len(wav), int(chunk.end * sample_rate))
-            audio_chunk = wav[start_sample:end_sample]
-
-            if len(audio_chunk) < int(0.5 * sample_rate):
-                continue
-
-            chunk_path = tmpdir_path / f"chunk_{idx:05d}.wav"
-            sf.write(str(chunk_path), audio_chunk, sample_rate, subtype="PCM_16")
-
-            chunk_segments = transcribe_audio_chunk(
-                chunk_wav_path=chunk_path,
-                whisper_model=whisper_model,
-                language=language,
-            )
-
-            for seg in chunk_segments:
-                seg.start += chunk.start
-                seg.end += chunk.start
-                all_segments.append(seg)
-
-    all_segments = sorted(all_segments, key=lambda s: s.start)
-    all_segments = remove_repeated_segment_loops(all_segments, max_consecutive_repeats=2)
-
-    return all_segments
-
-
-def read_wav_duration(wav_path: Path) -> float:
-    with contextlib.closing(wave.open(str(wav_path), "rb")) as wf:
-        frames = wf.getnframes()
-        rate = wf.getframerate()
-        return frames / float(rate)
+    return sorted(segments, key=lambda seg: seg.start)
 
 
 def collect_speech_regions(
@@ -743,77 +655,30 @@ def collect_speech_regions(
     if frame_ms not in (10, 20, 30):
         raise ValueError("frame_ms must be 10, 20, or 30.")
 
+    import webrtcvad
+
     vad = webrtcvad.Vad(aggressiveness)
-
-    with wave.open(str(wav_path), "rb") as wf:
-        sample_rate = wf.getframerate()
-        channels = wf.getnchannels()
-        sample_width = wf.getsampwidth()
-        audio = wf.readframes(wf.getnframes())
-
-    if sample_rate != 16000 or channels != 1 or sample_width != 2:
-        raise RuntimeError(
-            "Expected 16 kHz mono 16-bit PCM WAV. "
-            "The ffmpeg extraction step should create this format."
-        )
-
-    frame_bytes = int(sample_rate * frame_ms / 1000) * sample_width
+    regions = []
     padding_frames = max(1, padding_ms // frame_ms)
-
-    frames = []
-
-    for i in range(0, len(audio) - frame_bytes + 1, frame_bytes):
-        start = (i / sample_width) / sample_rate
-        end = start + frame_ms / 1000
-        frame = audio[i:i + frame_bytes]
-        is_speech = vad.is_speech(frame, sample_rate)
-        frames.append((start, end, is_speech))
-
-    regions: List[SpeakerSegment] = []
-
-    active = False
-    region_start = 0.0
-    silence_count = 0
-
-    for start, end, is_speech in frames:
-        if is_speech and not active:
-            active = True
-            region_start = start
-            silence_count = 0
-
-        elif is_speech and active:
-            silence_count = 0
-
-        elif not is_speech and active:
-            silence_count += 1
-
-            if silence_count >= padding_frames:
-                region_end = end - padding_frames * frame_ms / 1000
-
-                if region_end - region_start >= min_region_seconds:
-                    regions.append(
-                        SpeakerSegment(
-                            start=region_start,
-                            end=region_end,
-                            speaker="UNKNOWN",
-                        )
-                    )
-
-                active = False
-                silence_count = 0
-
-    if active:
-        duration = read_wav_duration(wav_path)
-
-        if duration - region_start >= min_region_seconds:
-            regions.append(
-                SpeakerSegment(
-                    start=region_start,
-                    end=duration,
-                    speaker="UNKNOWN",
-                )
-            )
-
+    frame_samples = 16 * frame_ms
+    first = None
+    last = 0
+    with wave.open(str(wav_path), "rb") as wf:
+        if (wf.getframerate(), wf.getnchannels(), wf.getsampwidth()) != (16000, 1, 2):
+            raise RuntimeError("Expected 16 kHz mono 16-bit PCM WAV.")
+        duration = wf.getnframes() / 16000
+        for i in range(0, wf.getnframes(), frame_samples):
+            frame = wf.readframes(frame_samples)
+            if vad.is_speech(frame.ljust(frame_samples * 2, b"\0"), 16000):
+                if first is None:
+                    first = i
+                last = i + frame_samples
+            elif first is not None and i + frame_samples - last >= padding_frames * frame_samples:
+                if last - first >= min_region_seconds * 16000:
+                    regions.append(SpeakerSegment(first / 16000, last / 16000, "UNKNOWN"))
+                first = None
+        if first is not None and duration - first / 16000 >= min_region_seconds:
+            regions.append(SpeakerSegment(first / 16000, duration, "UNKNOWN"))
     return regions
 
 
@@ -828,47 +693,39 @@ def split_long_regions(
     chunks: List[SpeakerSegment] = []
 
     for region in regions:
-        cur = region.start
-
-        while cur < region.end:
-            nxt = min(cur + max_len, region.end)
-
-            if nxt - cur >= min_len:
-                chunks.append(
-                    SpeakerSegment(
-                        start=cur,
-                        end=nxt,
-                        speaker="UNKNOWN",
-                    )
-                )
-
-            cur = nxt
+        duration = region.end - region.start
+        if duration < min_len:
+            continue
+        # Redistribute short tails instead of dropping the end of a turn.
+        count = math.ceil(duration / max_len)
+        for i in range(count):
+            chunks.append(SpeakerSegment(
+                region.start + duration * i / count,
+                region.start + duration * (i + 1) / count,
+                "UNKNOWN",
+            ))
 
     return chunks
 
 
-def estimate_num_speakers(
-    embeddings: np.ndarray,
-    min_speakers: Optional[int],
-    max_speakers: Optional[int],
-) -> int:
-    """
-    Simple fallback speaker-count heuristic.
+def cluster_speakers(embeddings, min_speakers=None, max_speakers=None):
+    """Cut one average-linkage tree using voice similarity and caller bounds."""
+    from scipy.cluster.hierarchy import cut_tree, fcluster, linkage
 
-    Best result:
-      --min-speakers 3 --max-speakers 3
-    """
-    if min_speakers is not None and max_speakers is not None:
-        if min_speakers == max_speakers:
-            return min_speakers
-
-    if max_speakers is not None:
-        return max_speakers
-
-    if min_speakers is not None:
-        return min_speakers
-
-    return min(4, max(2, len(embeddings) // 8))
+    n = len(embeddings)
+    lower = min(n, min_speakers or 1)
+    upper = min(n, max_speakers or max(4, lower))
+    if upper == 1:
+        return [0] * n
+    tree = linkage(embeddings, method="average", metric="cosine")
+    # Heuristic cosine distance. Similar samples can belong to a single voice.
+    labels = fcluster(tree, t=0.30, criterion="distance")
+    count = int(labels.max())
+    if lower <= count <= upper:
+        # Keep labels in order of first appearance, independent of tree order.
+        ids = {}
+        return [ids.setdefault(label, len(ids)) for label in labels]
+    return cut_tree(tree, n_clusters=max(lower, min(count, upper))).ravel()
 
 
 def merge_speaker_segments(
@@ -898,11 +755,17 @@ def merge_speaker_segments(
     return merged
 
 
+@lru_cache(maxsize=1)
+def speaker_encoder():
+    from resemblyzer import VoiceEncoder
+    return VoiceEncoder()
+
+
 def diarize_audio(
     wav_path: Path,
+    speech_regions: List[SpeakerSegment],
     min_speakers: Optional[int] = None,
     max_speakers: Optional[int] = None,
-    vad_aggressiveness: int = 2,
 ) -> List[SpeakerSegment]:
     """
     Hugging Face-free local diarization using:
@@ -912,10 +775,9 @@ def diarize_audio(
     """
     print("Diarizing locally with Resemblyzer + WebRTC VAD + clustering")
 
-    speech_regions = collect_speech_regions(
-        wav_path=wav_path,
-        aggressiveness=vad_aggressiveness,
-    )
+    import numpy as np
+    import soundfile as sf
+    from resemblyzer import preprocess_wav
 
     chunks = split_long_regions(speech_regions)
 
@@ -923,52 +785,27 @@ def diarize_audio(
         print("No speech chunks detected.")
         return []
 
-    wav, sample_rate = sf.read(str(wav_path))
-
-    if wav.ndim > 1:
-        wav = wav[:, 0]
-
-    encoder = VoiceEncoder()
-
+    encoder = speaker_encoder()
     embeddings = []
-    valid_chunks: List[SpeakerSegment] = []
-
-    for chunk in chunks:
-        start_sample = int(chunk.start * sample_rate)
-        end_sample = int(chunk.end * sample_rate)
-
-        audio_chunk = wav[start_sample:end_sample]
-
-        if len(audio_chunk) < sample_rate:
-            continue
-
-        processed = preprocess_wav(audio_chunk, source_sr=sample_rate)
-        embedding = encoder.embed_utterance(processed)
-
-        embeddings.append(embedding)
-        valid_chunks.append(chunk)
+    valid_chunks = []
+    with sf.SoundFile(str(wav_path)) as wav:
+        for chunk in chunks:
+            start = round(chunk.start * wav.samplerate)
+            wav.seek(start)
+            audio = wav.read(round(chunk.end * wav.samplerate) - start, dtype="float32")
+            processed = preprocess_wav(audio, source_sr=wav.samplerate)
+            if not len(processed) or not np.isfinite(processed).all():
+                continue
+            embedding = encoder.embed_utterance(processed)
+            if np.isfinite(embedding).all() and np.linalg.norm(embedding) > 0:
+                embeddings.append(embedding)
+                valid_chunks.append(chunk)
 
     if not embeddings:
         print("No valid speaker embeddings created.")
         return []
 
-    embeddings_array = np.vstack(embeddings)
-
-    n_speakers = estimate_num_speakers(
-        embeddings=embeddings_array,
-        min_speakers=min_speakers,
-        max_speakers=max_speakers,
-    )
-
-    n_speakers = max(1, min(n_speakers, len(valid_chunks)))
-
-    clustering = AgglomerativeClustering(
-        n_clusters=n_speakers,
-        metric="cosine",
-        linkage="average",
-    )
-
-    labels = clustering.fit_predict(embeddings_array)
+    labels = cluster_speakers(np.vstack(embeddings), min_speakers, max_speakers)
 
     diarized: List[SpeakerSegment] = []
 
@@ -998,29 +835,23 @@ def assign_speakers(
     speaker_segments: List[SpeakerSegment],
 ) -> List[TranscriptSegment]:
     """
-    Assigns each Whisper transcript segment to the speaker segment
-    with the greatest timestamp overlap.
+    Sum overlap by speaker across all turns intersecting each transcript.
+    Both lists are chronological in the recording pipeline.
     """
-    if not speaker_segments:
-        return transcript_segments
-
+    first = 0
     for t in transcript_segments:
-        best_speaker = "UNKNOWN"
-        best_overlap = 0.0
-
-        for s in speaker_segments:
-            overlap = overlap_seconds(
-                t.start,
-                t.end,
-                s.start,
-                s.end,
-            )
-
-            if overlap > best_overlap:
-                best_overlap = overlap
-                best_speaker = s.speaker
-
-        t.speaker = best_speaker
+        while first < len(speaker_segments) and speaker_segments[first].end <= t.start:
+            first += 1
+        totals = {}
+        for i in range(first, len(speaker_segments)):
+            turn = speaker_segments[i]
+            if turn.start >= t.end:
+                break
+            overlap = overlap_seconds(t.start, t.end, turn.start, turn.end)
+            if overlap:
+                totals[turn.speaker] = totals.get(turn.speaker, 0.0) + overlap
+        if totals:
+            t.speaker = max(totals, key=totals.get)
 
     return transcript_segments
 
@@ -1043,8 +874,8 @@ def merge_adjacent_transcript_segments(
         same_speaker = seg.speaker == prev.speaker
         small_gap = seg.start - prev.end <= max_gap_seconds
 
-        if same_speaker and small_gap:
-            prev.end = seg.end
+        if same_speaker and small_gap and seg.end - prev.start <= 30.0:
+            prev.end = max(prev.end, seg.end)
             prev.text = f"{prev.text} {seg.text}".strip()
         else:
             merged.append(seg)
@@ -1146,6 +977,8 @@ def call_ollama(
     temperature: float = 0.2,
     num_ctx: int = 32768,
 ) -> str:
+    import requests
+
     response = requests.post(
         f"{ollama_url}/api/generate",
         json={
@@ -1445,41 +1278,22 @@ def find_zoom_audio_file(video_path: Path) -> Optional[Path]:
       audio_only.mp4
     """
     folder = video_path.parent
-
-    preferred_names = [
-        "audio_only.m4a",
-        "audio_only.mp4",
-        "audio.m4a",
-        "audio.wav",
-        "Audio Record.m4a",
-    ]
-
-    for name in preferred_names:
-        candidate = folder / name
-        if candidate.exists() and candidate.is_file():
+    files = sorted(p for p in folder.iterdir()
+                   if p.is_file() and not is_generated_or_temporary_file(p))
+    candidates = [p for p in files if is_audio_file(p) or p.name.lower() == "audio_only.mp4"]
+    # A same-stem track is unambiguous even in a folder with several meetings.
+    for candidate in candidates:
+        if candidate.stem.lower() == video_path.stem.lower() and candidate != video_path:
             return candidate
 
-    candidates = [
-        p for p in folder.iterdir()
-        if is_audio_file(p)
-        and not is_generated_or_temporary_file(p)
-        and p.resolve() != video_path.resolve()
-    ]
-
-    if not candidates:
+    videos = [p for p in files if is_video_file(p) and p.name.lower() != "audio_only.mp4"]
+    if len(videos) != 1 or video_path not in videos:
         return None
-
-    # Prefer audio-ish names first.
-    for candidate in sorted(candidates):
-        lower = candidate.name.lower()
-        if "audio" in lower or "zoom" in lower or "record" in lower:
-            return candidate
-
-    # If there is only one separate audio file, use it.
-    if len(candidates) == 1:
-        return candidates[0]
-
-    return None
+    for name in ("audio_only.m4a", "audio_only.mp4", "audio.m4a", "audio.wav", "audio record.m4a"):
+        for candidate in candidates:
+            if candidate.name.lower() == name:
+                return candidate
+    return candidates[0] if len(candidates) == 1 else None
 
 
 def transcript_output_paths(out_dir: Path, base_name: str) -> List[Path]:
@@ -1542,7 +1356,7 @@ def choose_source_for_recording(
       video = always use the video/audio file provided
       audio = require/prefer a separate audio file for videos
     """
-    if is_audio_file(recording_path):
+    if is_audio_file(recording_path) or recording_path.name.lower() == "audio_only.mp4":
         return recording_path
 
     if not is_video_file(recording_path):
@@ -1623,8 +1437,8 @@ def discover_recordings(
             if p.is_file() and not is_generated_or_temporary_file(p)
         ]
 
-        videos = sorted([p for p in files if is_video_file(p)])
-        audios = sorted([p for p in files if is_audio_file(p)])
+        videos = sorted(p for p in files if is_video_file(p) and p.name.lower() != "audio_only.mp4")
+        audios = sorted(p for p in files if is_audio_file(p) or p.name.lower() == "audio_only.mp4")
 
         if videos:
             for video in videos:
@@ -1701,14 +1515,27 @@ def process_recording_job(
 
     extract_audio(job.source_audio_or_video, wav_path)
 
+    speech_regions = collect_speech_regions(
+        wav_path, aggressiveness=args.vad_aggressiveness, min_region_seconds=0.24,
+    )
+    if not speech_regions:
+        print("No speech detected. Skipping Whisper and summary. Try --vad-aggressiveness 0.")
+        return
+
     transcript_segments = transcribe_audio(
+        speech_regions=speech_regions,
+        initial_prompt=args.initial_prompt,
         wav_path=wav_path,
         whisper_model=args.resolved_whisper_model,
         language=args.language,
     )
 
-    if args.skip_diarization:
-        print("Skipping diarization.")
+    if not transcript_segments:
+        print("No usable speech recognized. Skipping diarization and summary.")
+        return
+
+    if args.skip_diarization or args.max_speakers == 1:
+        print("Using a single speaker label.")
         speaker_segments = []
         for seg in transcript_segments:
             seg.speaker = "SPEAKER_00"
@@ -1717,7 +1544,7 @@ def process_recording_job(
             wav_path=wav_path,
             min_speakers=args.min_speakers,
             max_speakers=args.max_speakers,
-            vad_aggressiveness=args.vad_aggressiveness,
+            speech_regions=speech_regions,
         )
 
         transcript_segments = assign_speakers(
@@ -1725,6 +1552,7 @@ def process_recording_job(
             speaker_segments=speaker_segments,
         )
 
+    transcript_segments = remove_repeated_segment_loops(transcript_segments)
     transcript_segments = merge_adjacent_transcript_segments(transcript_segments)
     transcript_segments = clean_transcript_segments_after_merge(transcript_segments)
 
@@ -1877,6 +1705,11 @@ def main() -> None:
     )
 
     parser.add_argument(
+        "--initial-prompt",
+        help="Short vocabulary hint for Whisper, e.g. names and technical terms.",
+    )
+
+    parser.add_argument(
         "--language",
         default=None,
         help="Optional language code, e.g. en, de, fr. Use 'en' for English, not 'eng'.",
@@ -1901,7 +1734,7 @@ def main() -> None:
         type=int,
         default=2,
         choices=[0, 1, 2, 3],
-        help="WebRTC VAD aggressiveness for diarization: 0 least aggressive, 3 most aggressive.",
+        help="WebRTC VAD aggressiveness for transcription and diarization: 0 least aggressive, 3 most aggressive.",
     )
 
     parser.add_argument(
@@ -1949,41 +1782,18 @@ def main() -> None:
 
     args = parser.parse_args()
 
-    require_apple_silicon()
-
     if args.check_models:
         print_model_status(args.ollama_url)
         return
-
     if not args.input_path:
         parser.error("input_path is required unless --check-models is used")
-
-    # Backward-compatible aliases take precedence when explicitly supplied.
-    whisper_selection = args.whisper_model or args.model
-    summary_selection = args.ollama_model or args.summary_model
-
-    args.resolved_whisper_model = resolve_whisper_model(
-        whisper_selection,
-        offline=args.offline,
-    )
-
-    if args.skip_summary:
-        args.resolved_ollama_model = None
-    else:
-        args.resolved_ollama_model = resolve_ollama_model(
-            summary_selection,
-            args.ollama_url,
-        )
-
-    print("Selected models:")
-    print(f"  Transcription: {args.resolved_whisper_model}")
-    if args.skip_summary:
-        print("  Summary:       skipped")
-    else:
-        print(f"  Summary:       {args.resolved_ollama_model}")
-    print()
+    if any(n is not None and n < 1 for n in (args.min_speakers, args.max_speakers)):
+        parser.error("speaker counts must be positive")
+    if args.min_speakers and args.max_speakers and args.min_speakers > args.max_speakers:
+        parser.error("--min-speakers cannot exceed --max-speakers")
 
     input_path = Path(args.input_path).expanduser().resolve()
+    print(f"Scanning: {input_path}")
     batch_out_root = Path(args.out_dir).expanduser().resolve() if args.out_dir else None
 
     jobs = discover_recordings(
@@ -2015,9 +1825,6 @@ def main() -> None:
     if args.dry_run:
         print()
         print("Dry run. No files will be processed.")
-        print(f"Transcription model: {args.resolved_whisper_model}")
-        if not args.skip_summary:
-            print(f"Summary model:       {args.resolved_ollama_model}")
         for job in jobs:
             status = "SKIP exists" if transcript_already_exists(job.output_dir, job.base_name) and not args.force else "PROCESS"
             print(f"[{status}]")
@@ -2026,11 +1833,25 @@ def main() -> None:
             print(f"  output:    {job.output_dir}")
         return
 
-    failures = 0
+    if not pending_jobs:
+        return
 
-    for index, job in enumerate(jobs, start=1):
+    require_apple_silicon()
+    args.resolved_whisper_model = resolve_whisper_model(
+        args.whisper_model or args.model, offline=args.offline,
+    )
+    print(f"Transcription model: {args.resolved_whisper_model}")
+    args.resolved_ollama_model = None
+    if not args.skip_summary:
+        args.resolved_ollama_model = resolve_ollama_model(
+            args.ollama_model or args.summary_model, args.ollama_url,
+        )
+        print(f"Summary model: {args.resolved_ollama_model}")
+
+    failures = 0
+    for index, job in enumerate(pending_jobs, start=1):
         print()
-        print(f"Job {index}/{len(jobs)}")
+        print(f"Job {index}/{len(pending_jobs)}")
 
         try:
             process_recording_job(job, args)
